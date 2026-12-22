@@ -40,7 +40,7 @@ impl KeyPoller {
 pub fn spawn_typer(ptt_down: Arc<AtomicBool>) -> std::sync::mpsc::Sender<String> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
-        use enigo::{Enigo, Keyboard, Settings};
+        use enigo::{Enigo, Settings};
         let mut enigo = None;
         for text in rx {
             wait_for_release(&ptt_down);
@@ -51,7 +51,7 @@ pub fn spawn_typer(ptt_down: Arc<AtomicBool>) -> std::sync::mpsc::Sender<String>
             }
             let Some(e) = enigo.as_mut() else { continue };
             let started = std::time::Instant::now();
-            match e.text(&text) {
+            match type_text(e, &text) {
                 Ok(()) => log::info!(
                     "typed {} chars in {} ms",
                     text.chars().count(),
@@ -62,6 +62,28 @@ pub fn spawn_typer(ptt_down: Arc<AtomicBool>) -> std::sync::mpsc::Sender<String>
         }
     });
     tx
+}
+
+/// On X11, enigo types a character missing from the unshifted keymap level by rebinding a spare
+/// keycode right before pressing it, and the app (or fcitx5) can read the press before the new
+/// keymap, dropping the character. Capitals are the usual case, so they are typed as Shift + the
+/// lowercase key, which needs no rebinding.
+/// shortcut: shifted symbols (? ! " :) are still rebound; read the X keymap if those drop too.
+fn type_text(kb: &mut impl enigo::Keyboard, text: &str) -> enigo::InputResult<()> {
+    use enigo::{Direction, Key};
+    if !cfg!(target_os = "linux") {
+        return kb.text(text);
+    }
+    let mut start = 0;
+    for (i, c) in text.char_indices().filter(|(_, c)| c.is_ascii_uppercase()) {
+        kb.text(&text[start..i])?;
+        kb.key(Key::Shift, Direction::Press)?;
+        let typed = kb.key(Key::Unicode(c.to_ascii_lowercase()), Direction::Click);
+        kb.key(Key::Shift, Direction::Release)?; // even on error: a stuck Shift breaks the desktop
+        typed?;
+        start = i + 1;
+    }
+    kb.text(&text[start..])
 }
 
 fn wait_for_release(ptt_down: &AtomicBool) {
@@ -84,6 +106,49 @@ mod tests {
         down.store(false, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(100));
         assert!(wait.is_finished(), "types right after release");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn capitals_use_shift_not_rebinding() {
+        use enigo::Direction::{Click, Press, Release};
+        use enigo::Key::{Shift, Unicode};
+
+        #[derive(Default)]
+        struct FakeKeyboard(Vec<(enigo::Key, enigo::Direction)>);
+        impl enigo::Keyboard for FakeKeyboard {
+            fn fast_text(&mut self, _: &str) -> enigo::InputResult<Option<()>> {
+                Ok(None) // like X11: fall back to one key per character
+            }
+            fn key(&mut self, key: enigo::Key, dir: enigo::Direction) -> enigo::InputResult<()> {
+                self.0.push((key, dir));
+                Ok(())
+            }
+            fn raw(&mut self, _: u16, _: enigo::Direction) -> enigo::InputResult<()> {
+                unreachable!()
+            }
+        }
+
+        let mut kb = FakeKeyboard::default();
+        type_text(&mut kb, "Hi, OK ").unwrap();
+        assert_eq!(
+            kb.0,
+            [
+                (Shift, Press),
+                (Unicode('h'), Click),
+                (Shift, Release),
+                (Unicode('i'), Click),
+                (Unicode(','), Click),
+                (Unicode(' '), Click),
+                (Shift, Press),
+                (Unicode('o'), Click),
+                (Shift, Release),
+                (Shift, Press),
+                (Unicode('k'), Click),
+                (Shift, Release),
+                (Unicode(' '), Click),
+            ]
+        );
     }
 
     #[test]
